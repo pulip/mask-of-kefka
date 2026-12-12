@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -27,11 +29,43 @@ internal static unsafe class GameSources
 
     internal static Device* GameDevice => Device.Instance();
 
+    // Cached render-target validation state (game render thread only).
+    // Avoids calling VirtualQuery (kernel syscall) twice every frame when the slot pointer is unchanged.
+    private static RenderTargetManager* cachedRtm;
+    private static int cachedIndex = -1;
+    private static Texture* cachedTexObj;
+    private static ID3D11Texture2D* cachedD3DTex;
+    private static uint cachedSwapWidth;
+    private static uint cachedSwapHeight;
+    private static uint cachedTexWidth;
+    private static uint cachedTexHeight;
+    private static uint cachedTexFormat;
+    private static int cachedRejectedIndex = -1;
+    private static Texture* cachedRejectedTexObj;
+
+    internal static void InvalidateCache()
+    {
+        cachedRtm = null;
+        cachedIndex = -1;
+        cachedTexObj = null;
+        cachedD3DTex = null;
+        cachedSwapWidth = 0;
+        cachedSwapHeight = 0;
+        cachedTexWidth = 0;
+        cachedTexHeight = 0;
+        cachedTexFormat = 0;
+        cachedRejectedIndex = -1;
+        cachedRejectedTexObj = null;
+    }
+
     /// <summary>Game backbuffer: scene + game UI, still without ImGui/Dalamud.</summary>
-    internal static bool TryGetBackBuffer(out ID3D11Texture2D* texture)
+    internal static bool TryGetBackBuffer(Device* dev, out ID3D11Texture2D* texture, out uint width, out uint height, out uint format)
     {
         texture = null;
-        var dev = Device.Instance();
+        width = 0;
+        height = 0;
+        format = 0;
+
         if (dev == null || dev->SwapChain == null)
             return false;
 
@@ -40,13 +74,19 @@ internal static unsafe class GameSources
             return false;
 
         texture = (ID3D11Texture2D*)bb->D3D11Texture2D;
+        width = bb->ActualWidth;
+        height = bb->ActualHeight;
+        format = (uint)bb->TextureFormat;
         return true;
     }
 
     /// <summary>Arbitrary game render target ("no UI" mode).</summary>
-    internal static bool TryGetRenderTarget(int index, out ID3D11Texture2D* texture)
+    internal static bool TryGetRenderTarget(Device* dev, int index, out ID3D11Texture2D* texture, out uint width, out uint height, out uint format)
     {
         texture = null;
+        width = 0;
+        height = 0;
+        format = 0;
 
         if (index < 0 || index >= RenderTargetSlotCount)
             return false;
@@ -55,12 +95,76 @@ internal static unsafe class GameSources
         if (rtm == null)
             return false;
 
+        var swapW = dev != null && dev->SwapChain != null ? dev->SwapChain->Width : 0u;
+        var swapH = dev != null && dev->SwapChain != null ? dev->SwapChain->Height : 0u;
+
         var slots = (Texture**)((byte*)rtm + RenderTargetTableOffset);
         var t = slots[index];
-        if (!LooksLikePointer(t) || !LooksLikePointer(t->D3D11Texture2D) || t->ActualWidth == 0 || t->ActualWidth > 16384)
-            return false;
 
-        texture = (ID3D11Texture2D*)t->D3D11Texture2D;
+        // Fast path: same validated slot pointer and unchanged metadata at the same swapchain
+        // resolution -> 0 VirtualQuery syscalls. Checking the scalar fields too catches dynamic
+        // resolution changes (e.g. DRS/FSR/DLSS) that alter ActualWidth/Height in place.
+        if (rtm == cachedRtm &&
+            index == cachedIndex &&
+            t == cachedTexObj &&
+            t != null &&
+            swapW == cachedSwapWidth &&
+            swapH == cachedSwapHeight &&
+            (ID3D11Texture2D*)t->D3D11Texture2D == cachedD3DTex &&
+            t->ActualWidth == cachedTexWidth &&
+            t->ActualHeight == cachedTexHeight &&
+            (uint)t->TextureFormat == cachedTexFormat)
+        {
+            texture = cachedD3DTex;
+            width = cachedTexWidth;
+            height = cachedTexHeight;
+            format = cachedTexFormat;
+            return true;
+        }
+
+        // Fast reject for an unchanged invalid slot (e.g. scalar field at a bad user index).
+        if (rtm == cachedRtm &&
+            index == cachedRejectedIndex &&
+            t == cachedRejectedTexObj &&
+            swapW == cachedSwapWidth &&
+            swapH == cachedSwapHeight)
+        {
+            return false;
+        }
+
+        if (!IsPlausibleTexture(t) || t->ActualWidth == 0 || t->ActualWidth > 16384 || t->ActualHeight == 0 || t->ActualHeight > 16384)
+        {
+            cachedRtm = rtm;
+            cachedRejectedIndex = index;
+            cachedRejectedTexObj = t;
+            cachedSwapWidth = swapW;
+            cachedSwapHeight = swapH;
+            cachedTexObj = null;
+            cachedD3DTex = null;
+            return false;
+        }
+
+        var d3dTex = (ID3D11Texture2D*)t->D3D11Texture2D;
+        var texW = t->ActualWidth;
+        var texH = t->ActualHeight;
+        var texFmt = (uint)t->TextureFormat;
+
+        cachedRtm = rtm;
+        cachedIndex = index;
+        cachedTexObj = t;
+        cachedD3DTex = d3dTex;
+        cachedSwapWidth = swapW;
+        cachedSwapHeight = swapH;
+        cachedTexWidth = texW;
+        cachedTexHeight = texH;
+        cachedTexFormat = texFmt;
+        cachedRejectedIndex = -1;
+        cachedRejectedTexObj = null;
+
+        texture = d3dTex;
+        width = texW;
+        height = texH;
+        format = texFmt;
         return true;
     }
 
@@ -79,7 +183,7 @@ internal static unsafe class GameSources
         for (var i = 0; i < RenderTargetSlotCount; i++)
         {
             var t = slots[i];
-            if (!LooksLikePointer(t) || !LooksLikePointer(t->D3D11Texture2D))
+            if (!IsPlausibleTexture(t))
                 continue;
             if (t->ActualWidth == 0 || t->ActualWidth > 16384 || t->ActualHeight == 0 || t->ActualHeight > 16384)
                 continue;
@@ -91,7 +195,70 @@ internal static unsafe class GameSources
     /// <summary>
     /// The table mixes pointers with scalar fields (ints, flags). Before dereferencing,
     /// require a canonical, 8-aligned user-space address to avoid access violations.
+    /// This alone is not sufficient: scalar pairs (e.g. two resolution uints) and function
+    /// pointers form canonical aligned values too. Such false positives crashed the game in
+    /// DumpRenderTargets, so candidates must also pass IsReadableRange below.
     /// </summary>
     private static bool LooksLikePointer(void* p)
         => p != null && ((nuint)p & 0x7) == 0 && (nuint)p > 0x10000 && (nuint)p < 0x7FFF_FFFF_0000;
+
+    // Fields we dereference end at D3D11ShaderResourceView (+0x70, 8 bytes).
+    private const int TextureFieldsSize = 0x78;
+
+    private static bool IsPlausibleTexture(Texture* t)
+    {
+        if (!LooksLikePointer(t) || !IsReadableRange(t, (nuint)TextureFieldsSize))
+            return false;
+
+        var tex = t->D3D11Texture2D;
+        return LooksLikePointer(tex) && IsReadableRange(tex, (nuint)sizeof(nuint));
+    }
+
+    /// <summary>
+    /// True only if the whole range lies in a single committed, readable, non-executable
+    /// region. Executable pages are rejected so code pointers (e.g. RenderSizeCallback in
+    /// the table tail) can never pass; Texture objects live on the heap.
+    /// </summary>
+    private static bool IsReadableRange(void* p, nuint size)
+    {
+        if (p == null || size == 0)
+            return false;
+
+        var addr = (nuint)p;
+        if (addr + size < addr)
+            return false;
+
+        if (VirtualQuery(p, out var mbi, (nuint)sizeof(MemoryBasicInformation)) == 0)
+            return false;
+
+        const uint MEM_COMMIT = 0x1000;
+        const uint PAGE_GUARD = 0x100;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0)
+            return false;
+
+        // PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY (low byte, modifiers masked out).
+        if ((mbi.Protect & 0xFF) is not (0x02 or 0x04 or 0x08))
+            return false;
+
+        var regionEnd = (nuint)mbi.BaseAddress + mbi.RegionSize;
+        return addr + size <= regionEnd;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryBasicInformation
+    {
+        public void* BaseAddress;
+        public void* AllocationBase;
+        public uint AllocationProtect;
+        public nuint RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nuint VirtualQuery(
+        void* address,
+        out MemoryBasicInformation buffer,
+        nuint length);
 }

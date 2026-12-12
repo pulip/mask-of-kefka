@@ -9,8 +9,9 @@ namespace MaskOfKefka.Output;
 
 /// <summary>
 /// One output "session": the shared-frame bridge plus the window (with its own device and
-/// render loop). On the game's render thread the only work is a texture copy into the
-/// shared textures; presentation never touches the game's frame.
+/// event-driven render loop). On the game's render thread the only work is a single
+/// CopyResource into a free ring slot (no Flush, no GetDesc, no VirtualQuery in steady state),
+/// and zero work at all when the output window is minimized or backpressured.
 /// </summary>
 internal sealed unsafe class OutputSession : IDisposable
 {
@@ -18,10 +19,14 @@ internal sealed unsafe class OutputSession : IDisposable
     private readonly OutputWindowHost host;
     private uint frameCounter;
     private bool bridgeInitialized;
+    private bool lastBorderless;
+    private bool lastParkOffscreen;
 
-    private OutputSession(nint adapterPtr)
+    private OutputSession(nint adapterPtr, bool borderless, bool parkOffscreen)
     {
         host = new OutputWindowHost(bridge, adapterPtr);
+        lastBorderless = borderless;
+        lastParkOffscreen = parkOffscreen;
     }
 
     /// <summary>The user closed the window (or its thread died).</summary>
@@ -29,6 +34,8 @@ internal sealed unsafe class OutputSession : IDisposable
 
     public static OutputSession Start(IPluginLog log, Configuration config)
     {
+        GameSources.InvalidateCache();
+
         var dev = GameSources.GameDevice;
         if (dev == null || dev->SwapChain == null || dev->D3D11Forwarder == null)
             throw new InvalidOperationException("Game device unavailable.");
@@ -49,13 +56,14 @@ internal sealed unsafe class OutputSession : IDisposable
             dxgiDevice->Release();
         }
 
-        var session = new OutputSession((nint)adapter);
-        session.host.Start((int)dev->SwapChain->Width, (int)dev->SwapChain->Height, config.Borderless, config.StartMinimized);
+        var session = new OutputSession((nint)adapter, config.Borderless, config.ParkOffscreen);
+        session.host.Start((int)dev->SwapChain->Width, (int)dev->SwapChain->Height, config.Borderless, config.StartMinimized, config.ParkOffscreen);
         log.Information("Output window opened ({Width}x{Height}).", dev->SwapChain->Width, dev->SwapChain->Height);
         return session;
     }
 
-    /// <summary>Minimizes the output window (the recommended state while streaming).</summary>
+    /// <summary>Minimizes the output window. OBS only; Discord cannot capture minimized
+    /// windows - use Configuration.ParkOffscreen there.</summary>
     public void MinimizeWindow() => host.Minimize();
 
     public void RenderFrame(Configuration config)
@@ -63,12 +71,36 @@ internal sealed unsafe class OutputSession : IDisposable
         if (host.Closed)
             return;
 
-        host.SetBorderless(config.Borderless); // no-op when unchanged
+        // Always promote the previous frame's CopyResource (which was flushed by the game's
+        // own Present()) even if this frame will be skipped by rate limiting or backpressure.
+        bridge.PublishPending();
+
+        if (host.Ready)
+        {
+            var wantBorderless = config.Borderless;
+            if (wantBorderless != lastBorderless)
+            {
+                lastBorderless = wantBorderless;
+                host.SetBorderless(wantBorderless);
+            }
+
+            var wantParked = config.ParkOffscreen;
+            if (wantParked != lastParkOffscreen)
+            {
+                lastParkOffscreen = wantParked;
+                host.SetParked(wantParked);
+            }
+        }
 
         // Rate limiter: skips the copy entirely to ease GPU load.
         frameCounter++;
-        var interval = Math.Max(1, config.RenderEveryNthFrame);
+        var interval = config.RenderEveryNthFrame;
         if (interval > 1 && frameCounter % (uint)interval != 0)
+            return;
+
+        // Skip touching game D3D11 objects completely when minimized or when consumer already
+        // has fresh frames queued.
+        if (!bridge.ShouldCopyFrame())
             return;
 
         var dev = GameSources.GameDevice;
@@ -83,14 +115,14 @@ internal sealed unsafe class OutputSession : IDisposable
 
         var context = (ID3D11DeviceContext*)dev->D3D11DeviceContext;
 
-        if (!config.ShowGameUi && GameSources.TryGetRenderTarget(config.RenderTargetIndex, out var sceneTex))
+        if (!config.ShowGameUi && GameSources.TryGetRenderTarget(dev, config.RenderTargetIndex, out var sceneTex, out var sceneW, out var sceneH, out var sceneFmt))
         {
-            bridge.Publish(context, sceneTex);
+            bridge.CopyFrame(context, sceneTex, sceneW, sceneH, sceneFmt);
         }
-        else if (GameSources.TryGetBackBuffer(out var backBuffer))
+        else if (GameSources.TryGetBackBuffer(dev, out var backBuffer, out var bbW, out var bbH, out var bbFmt))
         {
             // Default mode (and fallback when the "no UI" index is stale after a patch).
-            bridge.Publish(context, backBuffer);
+            bridge.CopyFrame(context, backBuffer, bbW, bbH, bbFmt);
         }
     }
 
@@ -98,5 +130,6 @@ internal sealed unsafe class OutputSession : IDisposable
     {
         host.Dispose();
         bridge.Dispose();
+        GameSources.InvalidateCache();
     }
 }

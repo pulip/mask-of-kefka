@@ -29,14 +29,22 @@ public class ConfigWindow : Window
             plugin.OutputRequested = active;
         ImGui.TextDisabled("In OBS, use 'Window Capture' (Windows 10 method) on the \"Mask of Kefka\" window.");
 
-        ImGui.TextColored(new Vector4(1f, 0.75f, 0.25f, 1f), "Performance: keep the output window MINIMIZED while streaming.");
+        ImGui.TextColored(new Vector4(1f, 0.75f, 0.25f, 1f), "Performance vs capture: OBS tolerates a minimized window; Discord does not.");
         ImGui.TextWrapped(
-            "A visible output window can cost a lot of game fps (Windows composes it every frame). " +
-            "Set up your capture, then minimize the window: the cost drops to zero and, on current " +
-            "Windows 11, OBS/Discord keep capturing it normally. If your capture freezes while " +
-            "minimized (older Windows), keep the window small instead.");
-        if (plugin.OutputActive && ImGui.Button("Minimize output window"))
+            "A visible output window can cost a lot of game fps (Windows composes it every frame), so minimizing is free in OBS: set up Window Capture first, then minimize (works on current Windows 11). " +
+            "Discord cannot capture minimized windows at all - they vanish from its picker and stop updating - so never minimize for Discord. " +
+            "For Discord, enable Discord mode below: the window is parked mostly off-screen (only an 8px strip showing) yet stays visible/capturable at full resolution. " +
+            "If your capture freezes while minimized (older Windows/OBS), use Discord mode or keep the window small instead.");
+        if (plugin.OutputActive && ImGui.Button("Minimize output window (OBS only - breaks Discord)"))
             plugin.MinimizeOutput();
+
+        var parkOffscreen = config.ParkOffscreen;
+        if (ImGui.Checkbox("Discord mode: park window mostly off-screen, keep visible", ref parkOffscreen))
+        {
+            config.ParkOffscreen = parkOffscreen;
+            config.Save();
+        }
+        ImGui.TextDisabled("Full-resolution capture, effectively out of sight. Turning it off restores the previous window position.");
 
         ImGui.Separator();
 
@@ -93,7 +101,7 @@ public class ConfigWindow : Window
         ImGui.Separator();
 
         var startMinimized = config.StartMinimized;
-        if (ImGui.Checkbox("Open the output window minimized (recommended)", ref startMinimized))
+        if (ImGui.Checkbox("Open the output window minimized (OBS only)", ref startMinimized))
         {
             config.StartMinimized = startMinimized;
             config.Save();

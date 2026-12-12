@@ -30,11 +30,20 @@ public class Configuration : IPluginConfiguration
     public bool Borderless { get; set; } = false;
 
     /// <summary>
-    /// Open the output window minimized. Recommended: a visible output window can cost a
-    /// lot of game fps (DWM composition); minimized it costs nothing and capture keeps
-    /// working on current Windows 11.
+    /// Open the output window minimized. OBS keeps capturing a minimized window on current
+    /// Windows 11 (zero composition cost), but Discord cannot capture minimized windows at
+    /// all: they disappear from its source picker and stop updating. Use
+    /// <see cref="ParkOffscreen"/> for Discord instead.
     /// </summary>
     public bool StartMinimized { get; set; } = false;
+
+    /// <summary>
+    /// Discord mode: park the output window mostly off-screen (only an 8px strip stays on
+    /// the virtual screen) so it remains visible enough for capture apps to pick it up and
+    /// keep receiving frames, while being effectively out of sight. The full window surface
+    /// is still captured at full resolution.
+    /// </summary>
+    public bool ParkOffscreen { get; set; } = false;
 
     public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
 }
